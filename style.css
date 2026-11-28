@@ -49,6 +49,56 @@
     font-weight: 600;
 }
 
+/* 点标题收起 / 展开（只对扩展设置区里的面板生效） */
+.mr-fold-hit {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+    border-radius: 4px;
+}
+
+.mr-fold-hit:hover .mr-title {
+    color: var(--SmartThemeQuoteColor);
+}
+
+.mr-fold {
+    font-size: 11px;
+    opacity: 0.65;
+    transition: transform 0.15s ease;
+}
+
+.mr-panel.mr-collapsed .mr-fold {
+    transform: rotate(-90deg);
+}
+
+.mr-head-count {
+    font-size: 11px;
+    opacity: 0.55;
+    font-variant-numeric: tabular-nums;
+}
+
+.mr-head-count:empty {
+    display: none;
+}
+
+.mr-panel.mr-collapsed > *:not(.mr-head) {
+    display: none;
+}
+
+.mr-panel.mr-collapsed .mr-head {
+    margin-bottom: 0;
+}
+
+#mr_quick .mr-fold {
+    display: none;
+}
+
+#mr_quick .mr-fold-hit {
+    cursor: default;
+}
+
 .mr-spacer {
     flex: 1;
 }

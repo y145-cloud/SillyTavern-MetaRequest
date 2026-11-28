@@ -315,7 +315,11 @@ function panelHtml() {
     return `
 <div class="mr-panel">
     <div class="mr-head">
-        <span class="mr-title"><i class="fa-solid fa-bullseye"></i> 元指令</span>
+        <span class="mr-fold-hit" data-mr-action="fold" title="点击收起 / 展开">
+            <i class="fa-solid fa-chevron-down mr-fold"></i>
+            <span class="mr-title"><i class="fa-solid fa-bullseye"></i> 元指令</span>
+            <span class="mr-head-count"></span>
+        </span>
         <span class="mr-spacer"></span>
         <label class="mr-switch" title="关掉后不再注入，已记录的条目会保留">
             <input type="checkbox" data-mr-setting="enabled" ${s.enabled ? 'checked' : ''}>
@@ -409,6 +413,7 @@ function refreshUI() {
 
 function updateBadge() {
     const count = activeRequests().length;
+    $('.mr-head-count').text(count > 0 ? `${count} 条生效` : '');
     const $badge = $('#mr_badge');
     if (!$badge.length) {
         return;
@@ -416,6 +421,28 @@ function updateBadge() {
     $badge.find('.mr-badge-count').text(String(count));
     $badge.toggleClass('mr-on', count > 0 && settings().enabled);
     $badge.attr('title', settings().enabled ? `元指令：${count} 条生效中（点击管理）` : '元指令已关闭注入（点击管理）');
+}
+
+const COLLAPSE_STORAGE_KEY = 'meta-request:panel-collapsed';
+
+function readCollapsed() {
+    try {
+        return localStorage.getItem(COLLAPSE_STORAGE_KEY) === '1';
+    } catch {
+        return false;
+    }
+}
+
+function writeCollapsed(value) {
+    try {
+        localStorage.setItem(COLLAPSE_STORAGE_KEY, value ? '1' : '0');
+    } catch {
+        /* 隐私模式里存不了，忽略即可 */
+    }
+}
+
+function applyCollapsed($panel, value) {
+    $panel.toggleClass('mr-collapsed', Boolean(value));
 }
 
 function syncControls() {
@@ -469,6 +496,7 @@ function mountPanels() {
         $root = $('#mr_settings_root');
     }
     $root.html(panelHtml());
+    applyCollapsed($root.find('.mr-panel').first(), readCollapsed());
 
     if (!$('#mr_quick').length) {
         $('body').append(`<div id="mr_quick" class="mr-quick" role="dialog">${panelHtml()}</div>`);
@@ -511,6 +539,16 @@ function bindEvents() {
         const action = target.getAttribute('data-mr-action');
         if (action === 'toggle') {
             return; // 由 change 处理
+        }
+        if (action === 'fold') {
+            const $panel = $(target).closest('.mr-panel');
+            if (!$panel.length || $panel.closest('#mr_quick').length) {
+                return;
+            }
+            const collapsed = !$panel.hasClass('mr-collapsed');
+            applyCollapsed($panel, collapsed);
+            writeCollapsed(collapsed);
+            return;
         }
         if (action === 'open') {
             event.stopPropagation();
