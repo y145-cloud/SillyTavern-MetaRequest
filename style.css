@@ -33,6 +33,31 @@
     font-variant-numeric: tabular-nums;
 }
 
+/* 手机端（宽度 <= 1000px，与酒馆的 mobile-styles.css 断点一致）：
+   这个宽度下 #leftSendForm 只有 1.15em 宽、flex-wrap: wrap，是一列竖排的方按钮。
+   徽标如果还占一个 flex 槽位，就会把原有的按钮（选项 ☰、扩展魔法棒等）挤出可视区，
+   所以这里改成绝对定位：不参与布局，只是浮在输入框左上方。
+   定位参照物是 #nonQRFormItems（酒馆核心样式里它已是 position: relative）。 */
+@media screen and (max-width: 1000px) {
+    #mr_badge.mr-badge {
+        position: absolute;
+        left: 2px;
+        bottom: calc(100% + 4px);
+        height: 22px;
+        margin: 0;
+        padding: 0 7px;
+        border-radius: 11px;
+        font-size: 11px;
+        opacity: 0.82;
+        z-index: 5;
+    }
+
+    #mr_badge.mr-badge:active,
+    #mr_badge.mr-badge:hover {
+        opacity: 1;
+    }
+}
+
 .mr-panel {
     font-size: 13px;
     color: var(--SmartThemeBodyColor);
