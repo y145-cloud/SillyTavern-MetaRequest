@@ -1,0 +1,611 @@
+/**
+ * 元指令注入 (Meta Request) for SillyTavern
+ *
+ * 在聊天输入框里写 <request:内容>，发送时把这段内容截下来，不发给 AI，
+ * 之后每一轮生成都通过 extension prompt 自动注入到上下文里。
+ */
+
+import { extension_settings, getContext } from '../../../extensions.js';
+import {
+    chat,
+    chat_metadata,
+    eventSource,
+    event_types,
+    extension_prompt_roles,
+    extension_prompt_types,
+    saveSettingsDebounced,
+    setExtensionPrompt,
+} from '../../../../script.js';
+import { IGNORE_SYMBOL } from '../../../constants.js';
+import { escapeHtml } from '../../../utils.js';
+
+const MODULE_NAME = 'meta-request';
+const PROMPT_KEY = 'meta-request-injection';
+const CHAT_META_KEY = 'meta-request';
+
+const DEFAULT_SETTINGS = {
+    enabled: true,
+    header: '【元指令｜必须遵守】',
+    position: 1, // extension_prompt_types.IN_CHAT
+    depth: 0,
+    role: 0, // extension_prompt_roles.SYSTEM
+    defaultScope: 'chat', // 'chat' | 'global'
+    showBadge: true,
+    globalRequests: [],
+};
+
+// <request:内容> / <request：内容>，内容不能包含 ">"
+const REQUEST_TAG_RE = /<\s*request\s*[:：]\s*([\s\S]*?)>/gi;
+const REQUEST_TAG_TEST = /<\s*request\s*[:：]/i;
+
+/* ------------------------------------------------------------------ */
+/* 状态                                                                */
+/* ------------------------------------------------------------------ */
+
+function settings() {
+    if (!extension_settings[MODULE_NAME] || typeof extension_settings[MODULE_NAME] !== 'object') {
+        extension_settings[MODULE_NAME] = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+    }
+    const s = extension_settings[MODULE_NAME];
+    for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
+        if (s[key] === undefined) {
+            s[key] = Array.isArray(value) ? [] : value;
+        }
+    }
+    if (!Array.isArray(s.globalRequests)) {
+        s.globalRequests = [];
+    }
+    return s;
+}
+
+function uid() {
+    return 'mr_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+}
+
+function hasChat() {
+    try {
+        const ctx = getContext();
+        return Boolean(ctx.getCurrentChatId?.() || ctx.chatId);
+    } catch {
+        return false;
+    }
+}
+
+function chatRequests(create = true) {
+    if (!chat_metadata || typeof chat_metadata !== 'object') {
+        return [];
+    }
+    const bucket = chat_metadata[CHAT_META_KEY];
+    if (bucket && Array.isArray(bucket.requests)) {
+        return bucket.requests;
+    }
+    if (!create) {
+        return [];
+    }
+    chat_metadata[CHAT_META_KEY] = { requests: [] };
+    return chat_metadata[CHAT_META_KEY].requests;
+}
+
+function activeRequests() {
+    return [...chatRequests(false), ...settings().globalRequests].filter(r => r && r.enabled !== false && r.text);
+}
+
+function toast(message, type = 'success') {
+    try {
+        const t = window.toastr ?? globalThis.toastr;
+        if (t && typeof t[type] === 'function') {
+            t[type](message);
+            return;
+        }
+    } catch {
+        /* ignore */
+    }
+    console.log('[元指令]', message);
+}
+
+async function saveChatSafe() {
+    try {
+        const ctx = getContext();
+        await ctx.saveChat?.();
+    } catch (error) {
+        console.warn('[元指令] 保存聊天失败', error);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 注入                                                                */
+/* ------------------------------------------------------------------ */
+
+function buildInjection() {
+    const s = settings();
+    const items = activeRequests();
+    if (!s.enabled || items.length === 0) {
+        return '';
+    }
+    const body = items
+        .map((item, index) => `${index + 1}. ${String(item.text).replace(/\s+/g, ' ').trim()}`)
+        .join('\n');
+    return `${String(s.header || '').trim()}\n${body}`.trim();
+}
+
+function syncInjection() {
+    const s = settings();
+    const value = buildInjection();
+    if (!value) {
+        setExtensionPrompt(PROMPT_KEY, '', extension_prompt_types.IN_PROMPT, 0);
+        return;
+    }
+    const position = Number(s.position);
+    const depth = position === extension_prompt_types.IN_CHAT ? Math.max(0, Number(s.depth) || 0) : 0;
+    const role = Number(s.role) || extension_prompt_roles.SYSTEM;
+    setExtensionPrompt(PROMPT_KEY, value, position, depth, false, role);
+}
+
+/* ------------------------------------------------------------------ */
+/* 增删改                                                              */
+/* ------------------------------------------------------------------ */
+
+function addRequest(text, scope = 'chat') {
+    const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+    if (!clean) {
+        return null;
+    }
+    const target = scope === 'global' || !hasChat() ? 'global' : 'chat';
+    const bucket = target === 'global' ? settings().globalRequests : chatRequests();
+    if (bucket.some(item => item.text === clean)) {
+        return { duplicate: true, scope: target };
+    }
+    const item = { id: uid(), text: clean, enabled: true, created: Date.now() };
+    bucket.push(item);
+    if (target === 'global') {
+        saveSettingsDebounced();
+    } else {
+        saveChatSafe();
+    }
+    return item;
+}
+
+function findRequest(scope, id) {
+    const bucket = scope === 'global' ? settings().globalRequests : chatRequests(false);
+    const index = bucket.findIndex(item => item.id === id);
+    return { bucket, index };
+}
+
+function removeRequest(scope, id) {
+    const { bucket, index } = findRequest(scope, id);
+    if (index < 0) {
+        return;
+    }
+    bucket.splice(index, 1);
+    if (scope === 'global') {
+        saveSettingsDebounced();
+    } else {
+        saveChatSafe();
+    }
+    syncInjection();
+    refreshUI();
+}
+
+function setRequestEnabled(scope, id, enabled) {
+    const { bucket, index } = findRequest(scope, id);
+    if (index < 0) {
+        return;
+    }
+    bucket[index].enabled = Boolean(enabled);
+    if (scope === 'global') {
+        saveSettingsDebounced();
+    } else {
+        saveChatSafe();
+    }
+    syncInjection();
+    refreshUI();
+}
+
+function moveRequest(scope, id) {
+    const { bucket, index } = findRequest(scope, id);
+    if (index < 0) {
+        return;
+    }
+    const [item] = bucket.splice(index, 1);
+    const destination = scope === 'chat' ? settings().globalRequests : chatRequests();
+    if (destination.some(other => other.text === item.text)) {
+        bucket.splice(index, 0, item);
+        toast('另一侧已有同样的元指令', 'warning');
+        return;
+    }
+    destination.push(item);
+    saveSettingsDebounced();
+    saveChatSafe();
+    syncInjection();
+    refreshUI();
+    toast(scope === 'chat' ? '已提升为全局' : '已改为只在本聊天生效');
+}
+
+/* ------------------------------------------------------------------ */
+/* 捕获 <request:...>                                                  */
+/* ------------------------------------------------------------------ */
+
+function extractRequests(raw) {
+    const items = [];
+    const text = String(raw ?? '')
+        .replace(REQUEST_TAG_RE, (_match, body) => {
+            const content = String(body ?? '').trim();
+            if (content) {
+                items.push(content);
+            }
+            return '';
+        })
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+    return { text, items };
+}
+
+async function onMessageSent(messageId) {
+    try {
+        const message = chat?.[messageId];
+        if (!message || !message.is_user || message.is_system) {
+            return;
+        }
+        const raw = String(message.mes ?? '');
+        if (!REQUEST_TAG_TEST.test(raw)) {
+            return;
+        }
+        const { text, items } = extractRequests(raw);
+        if (items.length === 0) {
+            return;
+        }
+
+        const defaultScope = settings().defaultScope === 'global' ? 'global' : 'chat';
+        const captured = [];
+        for (const item of items) {
+            const added = addRequest(item, defaultScope);
+            if (added && !added.duplicate) {
+                captured.push(item);
+            }
+        }
+
+        message.extra = message.extra ?? {};
+        if (captured.length > 0) {
+            message.extra.metaRequest = [...(message.extra.metaRequest ?? []), ...captured];
+        }
+
+        if (text) {
+            message.mes = text;
+        } else {
+            // 整条消息只有元指令：留在聊天里当记录，但不参与上下文
+            message.extra.metaRequestOnly = true;
+            message.extra[IGNORE_SYMBOL] = true;
+        }
+
+        await saveChatSafe();
+        syncInjection();
+        refreshUI();
+
+        if (captured.length === 0) {
+            toast('元指令已存在，没有重复添加');
+        } else if (captured.length === 1) {
+            toast(`已记录元指令：${captured[0]}`);
+        } else {
+            toast(`已记录 ${captured.length} 条元指令`);
+        }
+    } catch (error) {
+        console.error('[元指令] 捕获失败', error);
+    }
+}
+
+/**
+ * IGNORE_SYMBOL 是 Symbol，不会写进聊天存档；重新载入聊天后要补回来。
+ */
+function hydrateIgnored() {
+    for (const message of chat ?? []) {
+        if (message?.extra?.metaRequestOnly) {
+            message.extra[IGNORE_SYMBOL] = true;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 界面                                                                */
+/* ------------------------------------------------------------------ */
+
+function panelHtml() {
+    const s = settings();
+    return `
+<div class="mr-panel">
+    <div class="mr-head">
+        <span class="mr-title"><i class="fa-solid fa-bullseye"></i> 元指令</span>
+        <span class="mr-spacer"></span>
+        <label class="mr-switch" title="关掉后不再注入，已记录的条目会保留">
+            <input type="checkbox" data-mr-setting="enabled" ${s.enabled ? 'checked' : ''}>
+            <span>注入</span>
+        </label>
+        <i class="fa-solid fa-xmark mr-close" data-mr-action="close" title="关闭"></i>
+    </div>
+    <div class="mr-hint">
+        在输入框里写 <code>&lt;request:内容&gt;</code>，发送时这段会被截下来（不发给 AI），之后每轮自动注入。<br>
+        句子里同时有正常文字时会照常发送。
+    </div>
+    <div class="mr-section">
+        <div class="mr-section-head"><span>本聊天</span><span class="mr-count" data-scope="chat">0</span></div>
+        <div class="mr-list" data-scope="chat"></div>
+    </div>
+    <div class="mr-section">
+        <div class="mr-section-head"><span>全局（所有聊天）</span><span class="mr-count" data-scope="global">0</span></div>
+        <div class="mr-list" data-scope="global"></div>
+    </div>
+    <div class="mr-add">
+        <textarea class="text_pole mr-input" rows="2" placeholder="手动写一条元指令，例如：每次回复不超过 100 字"></textarea>
+        <div class="mr-add-row">
+            <select class="text_pole mr-add-scope">
+                <option value="chat">加到本聊天</option>
+                <option value="global">加到全局</option>
+            </select>
+            <div class="menu_button mr-add-btn" data-mr-action="add">添加</div>
+        </div>
+    </div>
+    <details class="mr-adv">
+        <summary>注入设置</summary>
+        <div class="mr-adv-grid">
+            <label>位置
+                <select class="text_pole" data-mr-setting="position">
+                    <option value="1" ${Number(s.position) === 1 ? 'selected' : ''}>聊天内（按深度）</option>
+                    <option value="0" ${Number(s.position) === 0 ? 'selected' : ''}>故事字符串之后</option>
+                    <option value="2" ${Number(s.position) === 2 ? 'selected' : ''}>最前面</option>
+                </select>
+            </label>
+            <label>深度
+                <input type="number" min="0" max="10000" step="1" class="text_pole" data-mr-setting="depth" value="${Number(s.depth) || 0}">
+            </label>
+            <label>角色
+                <select class="text_pole" data-mr-setting="role">
+                    <option value="0" ${Number(s.role) === 0 ? 'selected' : ''}>system</option>
+                    <option value="1" ${Number(s.role) === 1 ? 'selected' : ''}>user</option>
+                    <option value="2" ${Number(s.role) === 2 ? 'selected' : ''}>assistant</option>
+                </select>
+            </label>
+            <label class="mr-wide">标题
+                <input type="text" class="text_pole" data-mr-setting="header" value="${escapeHtml(s.header)}">
+            </label>
+            <label class="mr-wide mr-check-line">
+                <input type="checkbox" data-mr-setting="defaultGlobal" ${s.defaultScope === 'global' ? 'checked' : ''}>
+                <span>新捕获的元指令默认加到全局</span>
+            </label>
+        </div>
+    </details>
+</div>`;
+}
+
+function itemHtml(item, scope) {
+    const other = scope === 'chat' ? '全局' : '本聊天';
+    const disabled = item.enabled === false;
+    return `
+<div class="mr-item ${disabled ? 'mr-off' : ''}" data-scope="${scope}" data-id="${item.id}">
+    <input type="checkbox" class="mr-check" data-mr-action="toggle" ${disabled ? '' : 'checked'} title="启用 / 停用">
+    <div class="mr-text" title="${escapeHtml(item.text)}">${escapeHtml(item.text)}</div>
+    <button class="mr-mini" data-mr-action="move" title="移到${other}">${scope === 'chat' ? '升为全局' : '改本聊天'}</button>
+    <i class="fa-solid fa-trash-can mr-icon-btn" data-mr-action="delete" title="删除"></i>
+</div>`;
+}
+
+function renderList(scope) {
+    const list = scope === 'global' ? settings().globalRequests : chatRequests(false);
+    const $lists = $(`.mr-list[data-scope="${scope}"]`);
+    if (list.length === 0) {
+        $lists.html(`<div class="mr-empty">${scope === 'chat' ? '这个聊天还没有元指令。' : '还没有全局元指令。'}</div>`);
+    } else {
+        $lists.html(list.map(item => itemHtml(item, scope)).join(''));
+    }
+    const active = list.filter(item => item && item.enabled !== false).length;
+    $(`.mr-count[data-scope="${scope}"]`).text(active === list.length ? String(active) : `${active}/${list.length}`);
+}
+
+function refreshUI() {
+    renderList('chat');
+    renderList('global');
+    updateBadge();
+}
+
+function updateBadge() {
+    const count = activeRequests().length;
+    const $badge = $('#mr_badge');
+    if (!$badge.length) {
+        return;
+    }
+    $badge.find('.mr-badge-count').text(String(count));
+    $badge.toggleClass('mr-on', count > 0 && settings().enabled);
+    $badge.attr('title', settings().enabled ? `元指令：${count} 条生效中（点击管理）` : '元指令已关闭注入（点击管理）');
+}
+
+function syncControls() {
+    const s = settings();
+    $('[data-mr-setting]').each(function () {
+        if (this === document.activeElement) {
+            return;
+        }
+        const key = this.getAttribute('data-mr-setting');
+        if (key === 'enabled') {
+            this.checked = Boolean(s.enabled);
+        } else if (key === 'defaultGlobal') {
+            this.checked = s.defaultScope === 'global';
+        } else if (key === 'header') {
+            this.value = s.header;
+        } else if (key === 'depth') {
+            this.value = String(Number(s.depth) || 0);
+        } else if (key === 'position') {
+            this.value = String(Number(s.position));
+        } else if (key === 'role') {
+            this.value = String(Number(s.role));
+        }
+    });
+}
+
+function applySetting(key, element) {
+    const s = settings();
+    if (key === 'enabled') {
+        s.enabled = Boolean(element.checked);
+    } else if (key === 'defaultGlobal') {
+        s.defaultScope = element.checked ? 'global' : 'chat';
+    } else if (key === 'position') {
+        s.position = Number(element.value);
+    } else if (key === 'depth') {
+        s.depth = Math.max(0, Math.min(10000, Number(element.value) || 0));
+    } else if (key === 'role') {
+        s.role = Number(element.value);
+    } else if (key === 'header') {
+        s.header = String(element.value);
+    }
+    saveSettingsDebounced();
+    syncInjection();
+    syncControls();
+    updateBadge();
+}
+
+function mountPanels() {
+    let $root = $('#mr_settings_root');
+    if (!$root.length) {
+        $('#extensions_settings2').append('<div id="mr_settings_root" class="mr-settings-root"></div>');
+        $root = $('#mr_settings_root');
+    }
+    $root.html(panelHtml());
+
+    if (!$('#mr_quick').length) {
+        $('body').append(`<div id="mr_quick" class="mr-quick" role="dialog">${panelHtml()}</div>`);
+    } else {
+        $('#mr_quick').html(panelHtml());
+    }
+
+    if (!$('#mr_badge').length && $('#leftSendForm').length) {
+        $('#leftSendForm').append(`
+            <div id="mr_badge" class="mr-badge" data-mr-action="open" title="元指令（点击管理）">
+                <i class="fa-solid fa-bullseye"></i><span class="mr-badge-count">0</span>
+            </div>`);
+    }
+}
+
+function removeItemFromUi(element, action) {
+    const $item = $(element).closest('.mr-item');
+    if (!$item.length) {
+        return;
+    }
+    const scope = $item.attr('data-scope');
+    const id = $item.attr('data-id');
+    if (action === 'delete') {
+        removeRequest(scope, id);
+        toast('已删除');
+    } else if (action === 'move') {
+        moveRequest(scope, id);
+    }
+}
+
+function bindEvents() {
+    document.addEventListener('click', event => {
+        const target = event.target instanceof Element ? event.target.closest('[data-mr-action]') : null;
+        if (!target) {
+            if ($('#mr_quick').hasClass('mr-open') && !(event.target instanceof Element && event.target.closest('#mr_quick'))) {
+                $('#mr_quick').removeClass('mr-open');
+            }
+            return;
+        }
+        const action = target.getAttribute('data-mr-action');
+        if (action === 'toggle') {
+            return; // 由 change 处理
+        }
+        if (action === 'open') {
+            event.stopPropagation();
+            $('#mr_quick').toggleClass('mr-open');
+            return;
+        }
+        if (action === 'close') {
+            $('#mr_quick').removeClass('mr-open');
+            return;
+        }
+        if (action === 'delete' || action === 'move') {
+            removeItemFromUi(target, action);
+            return;
+        }
+        if (action === 'add') {
+            const $add = $(target).closest('.mr-add');
+            const text = String($add.find('.mr-input').val() ?? '').trim();
+            const scope = String($add.find('.mr-add-scope').val() || 'chat');
+            if (!text) {
+                toast('先写点内容', 'warning');
+                return;
+            }
+            const result = addRequest(text, scope);
+            if (!result) {
+                toast('内容是空的', 'warning');
+                return;
+            }
+            if (result.duplicate) {
+                toast('已经有同样的元指令了', 'warning');
+                return;
+            }
+            $add.find('.mr-input').val('');
+            syncInjection();
+            refreshUI();
+            toast('已添加');
+        }
+    });
+
+    document.addEventListener('change', event => {
+        const element = event.target;
+        if (!(element instanceof HTMLElement)) {
+            return;
+        }
+        if (element.getAttribute('data-mr-action') === 'toggle') {
+            const $item = $(element).closest('.mr-item');
+            if ($item.length) {
+                setRequestEnabled($item.attr('data-scope'), $item.attr('data-id'), element.checked);
+            }
+            return;
+        }
+        const key = element.getAttribute('data-mr-setting');
+        if (key) {
+            applySetting(key, element);
+        }
+    });
+
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && $('#mr_quick').hasClass('mr-open')) {
+            $('#mr_quick').removeClass('mr-open');
+        }
+        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && event.target instanceof Element && event.target.classList.contains('mr-input')) {
+            const $add = $(event.target).closest('.mr-add');
+            $add.find('[data-mr-action="add"]').trigger('click');
+        }
+    });
+}
+
+/* ------------------------------------------------------------------ */
+/* 启动                                                                */
+/* ------------------------------------------------------------------ */
+
+jQuery(async () => {
+    try {
+        settings();
+        mountPanels();
+        bindEvents();
+        hydrateIgnored();
+        syncInjection();
+        refreshUI();
+        syncControls();
+
+        eventSource.on(event_types.MESSAGE_SENT, onMessageSent);
+        eventSource.on(event_types.CHAT_CHANGED, () => {
+            hydrateIgnored();
+            syncInjection();
+            refreshUI();
+            syncControls();
+        });
+        eventSource.on(event_types.GENERATION_AFTER_COMMANDS, () => {
+            hydrateIgnored();
+            syncInjection();
+        });
+
+        console.log('[元指令] 已加载');
+    } catch (error) {
+        console.error('[元指令] 初始化失败', error);
+    }
+});
