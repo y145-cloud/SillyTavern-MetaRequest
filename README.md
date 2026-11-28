@@ -14,7 +14,7 @@ SillyTavern → 顶部「扩展」图标 → Install Extension → 填仓库地�
 https://github.com/y145-cloud/SillyTavern-MetaRequest
 ```
 
-装完刷新页面（F5）。
+装完刷新页面（F5），然后在「扩展」面板里确认「元指令注入 (Meta Request)」是启用状态（装好后默认启用）。它的设置项出现在扩展设置区里，名字叫「元指令注入」。
 
 **方式二：手动**
 
