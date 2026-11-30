@@ -420,7 +420,7 @@ function updateBadge() {
     }
     $badge.find('.mr-badge-count').text(String(count));
     $badge.toggleClass('mr-on', count > 0 && settings().enabled);
-    $badge.attr('title', settings().enabled ? `元指令：${count} 条生效中（点击管理）` : '元指令已关闭注入（点击管理）');
+    $badge.attr('title', settings().enabled ? `元指令：${count} 条生效中（点击管理，按住可拖动）` : '元指令已关闭注入（点击管理，按住可拖动）');
 }
 
 const COLLAPSE_STORAGE_KEY = 'meta-request:panel-collapsed';
@@ -619,6 +619,163 @@ function enableQuickDrag() {
     });
 }
 
+/* ------------------------------------------------------------------ */
+/* 徽标拖动                                                            */
+/* ------------------------------------------------------------------ */
+
+const BADGE_POS_STORAGE_KEY = 'meta-request:badge-pos';
+let suppressBadgeOpen = false;
+
+function readBadgePos() {
+    try {
+        const raw = localStorage.getItem(BADGE_POS_STORAGE_KEY);
+        if (!raw) {
+            return null;
+        }
+        const parsed = JSON.parse(raw);
+        const left = Number(parsed?.left);
+        const top = Number(parsed?.top);
+        if (!Number.isFinite(left) || !Number.isFinite(top)) {
+            return null;
+        }
+        return { left, top };
+    } catch {
+        return null;
+    }
+}
+
+function writeBadgePos(pos) {
+    try {
+        if (!pos) {
+            localStorage.removeItem(BADGE_POS_STORAGE_KEY);
+            return;
+        }
+        localStorage.setItem(BADGE_POS_STORAGE_KEY, JSON.stringify({
+            left: Math.round(Number(pos.left) || 0),
+            top: Math.round(Number(pos.top) || 0),
+        }));
+    } catch {
+        /* 隐私模式里存不了，位置只在本次会话有效 */
+    }
+}
+
+function floatBadge(badge, left, top) {
+    badge.classList.add('mr-badge-floating');
+    if (badge.parentElement !== document.body) {
+        document.body.appendChild(badge);
+    }
+    const rect = badge.getBoundingClientRect();
+    const width = rect.width || 40;
+    const height = rect.height || 26;
+    const maxLeft = Math.max(QUICK_MARGIN, window.innerWidth - width - QUICK_MARGIN);
+    const maxTop = Math.max(QUICK_MARGIN, window.innerHeight - height - QUICK_MARGIN);
+    const nextLeft = Math.min(Math.max(Number(left) || 0, QUICK_MARGIN), maxLeft);
+    const nextTop = Math.min(Math.max(Number(top) || 0, QUICK_MARGIN), maxTop);
+    badge.style.position = 'fixed';
+    badge.style.left = `${nextLeft}px`;
+    badge.style.top = `${nextTop}px`;
+    badge.style.bottom = 'auto';
+    badge.style.right = 'auto';
+    badge.style.margin = '0';
+    return { left: nextLeft, top: nextTop };
+}
+
+function dockBadge(badge) {
+    writeBadgePos(null);
+    badge.classList.remove('mr-badge-floating', 'mr-dragging');
+    for (const prop of ['position', 'left', 'top', 'bottom', 'right', 'margin']) {
+        badge.style[prop] = '';
+    }
+    const $form = $('#leftSendForm');
+    if ($form.length) {
+        $form.append(badge);
+    }
+}
+
+function applyBadgePos(badge) {
+    const saved = readBadgePos();
+    if (!saved) {
+        return;
+    }
+    floatBadge(badge, saved.left, saved.top);
+}
+
+function enableBadgeDrag() {
+    const badge = document.getElementById('mr_badge');
+    if (!badge) {
+        return;
+    }
+
+    let drag = null;
+
+    const onMove = event => {
+        if (!drag) {
+            return;
+        }
+        const dx = event.clientX - drag.startX;
+        const dy = event.clientY - drag.startY;
+        if (!drag.active) {
+            if (Math.hypot(dx, dy) < 3) {
+                return;
+            }
+            drag.active = true;
+            badge.classList.add('mr-dragging');
+            floatBadge(badge, drag.originLeft, drag.originTop);
+        }
+        event.preventDefault();
+        floatBadge(badge, drag.originLeft + dx, drag.originTop + dy);
+    };
+
+    const onUp = () => {
+        if (!drag) {
+            return;
+        }
+        const moved = drag.active;
+        drag = null;
+        badge.classList.remove('mr-dragging');
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onUp, true);
+        if (moved) {
+            writeBadgePos({
+                left: Number.parseFloat(badge.style.left) || 0,
+                top: Number.parseFloat(badge.style.top) || 0,
+            });
+            suppressBadgeOpen = true;
+        }
+    };
+
+    badge.addEventListener('pointerdown', event => {
+        if (event.pointerType === 'mouse' && event.button !== 0) {
+            return;
+        }
+        suppressBadgeOpen = false;
+        const rect = badge.getBoundingClientRect();
+        drag = {
+            startX: event.clientX,
+            startY: event.clientY,
+            originLeft: rect.left,
+            originTop: rect.top,
+            active: false,
+        };
+        window.addEventListener('pointermove', onMove, true);
+        window.addEventListener('pointerup', onUp, true);
+        window.addEventListener('pointercancel', onUp, true);
+    });
+
+    badge.addEventListener('dblclick', () => {
+        dockBadge(badge);
+        toast('徽标已复位');
+    });
+
+    window.addEventListener('resize', () => {
+        const saved = readBadgePos();
+        if (saved) {
+            floatBadge(badge, saved.left, saved.top);
+        }
+    });
+}
+
 function syncControls() {
     const s = settings();
     $('[data-mr-setting]').each(function () {
@@ -692,6 +849,11 @@ function mountPanels() {
                 <i class="fa-solid fa-bullseye"></i><span class="mr-badge-count">0</span>
             </div>`);
     }
+
+    const badge = document.getElementById('mr_badge');
+    if (badge) {
+        applyBadgePos(badge);
+    }
 }
 
 function removeItemFromUi(element, action) {
@@ -734,6 +896,10 @@ function bindEvents() {
         }
         if (action === 'open') {
             event.stopPropagation();
+            if (suppressBadgeOpen) {
+                suppressBadgeOpen = false;
+                return;
+            }
             toggleQuick();
             return;
         }
@@ -808,6 +974,7 @@ jQuery(async () => {
         mountPanels();
         bindEvents();
         enableQuickDrag();
+        enableBadgeDrag();
         hydrateIgnored();
         syncInjection();
         refreshUI();

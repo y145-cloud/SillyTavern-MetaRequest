@@ -367,3 +367,25 @@
         bottom: 80px;
     }
 }
+
+/* 徽标被拖离输入框后：脱离文档流，浮在页面上任一处 */
+#mr_badge.mr-badge-floating {
+    position: fixed;
+    z-index: 30090;
+    margin: 0;
+    cursor: grab;
+    touch-action: none;
+    opacity: 0.92;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+#mr_badge.mr-badge-floating:hover,
+#mr_badge.mr-badge-floating:active {
+    opacity: 1;
+}
+
+#mr_badge.mr-badge.mr-dragging {
+    cursor: grabbing;
+    transition: none;
+    user-select: none;
+}
