@@ -122,7 +122,29 @@
 }
 
 #mr_quick .mr-fold-hit {
-    cursor: default;
+    cursor: grab;
+    touch-action: none;
+}
+
+#mr_quick .mr-head {
+    cursor: grab;
+    touch-action: none;
+}
+
+#mr_quick.mr-dragging,
+#mr_quick.mr-dragging * {
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+#mr_quick.mr-dragging .mr-head,
+#mr_quick.mr-dragging .mr-fold-hit {
+    cursor: grabbing;
+}
+
+#mr_quick.mr-dragging {
+    opacity: 0.92;
+    transition: none;
 }
 
 .mr-spacer {

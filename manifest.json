@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "y145-cloud",
-    "version": "1.1.1",
+    "version": "1.2.0",
     "homePage": "https://github.com/y145-cloud/SillyTavern-MetaRequest",
     "description": "在聊天里写 <request:内容> 即可记录一条元指令，之后每轮自动注入到 AI 上下文。",
     "license": "MIT"

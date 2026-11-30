@@ -445,6 +445,180 @@ function applyCollapsed($panel, value) {
     $panel.toggleClass('mr-collapsed', Boolean(value));
 }
 
+/* ------------------------------------------------------------------ */
+/* 悬浮窗拖动                                                          */
+/* ------------------------------------------------------------------ */
+
+const QUICK_POS_STORAGE_KEY = 'meta-request:quick-pos';
+const QUICK_MARGIN = 6;
+
+function readQuickPos() {
+    try {
+        const raw = localStorage.getItem(QUICK_POS_STORAGE_KEY);
+        if (!raw) {
+            return null;
+        }
+        const parsed = JSON.parse(raw);
+        const left = Number(parsed?.left);
+        const top = Number(parsed?.top);
+        if (!Number.isFinite(left) || !Number.isFinite(top)) {
+            return null;
+        }
+        return { left, top };
+    } catch {
+        return null;
+    }
+}
+
+function writeQuickPos(pos) {
+    try {
+        if (!pos) {
+            localStorage.removeItem(QUICK_POS_STORAGE_KEY);
+            return;
+        }
+        localStorage.setItem(QUICK_POS_STORAGE_KEY, JSON.stringify({
+            left: Math.round(Number(pos.left) || 0),
+            top: Math.round(Number(pos.top) || 0),
+        }));
+    } catch {
+        /* 隐私模式里存不了，位置只在本次会话有效 */
+    }
+}
+
+function placeQuick(el, left, top) {
+    const rect = el.getBoundingClientRect();
+    const width = rect.width || 0;
+    const height = rect.height || 0;
+    const maxLeft = Math.max(QUICK_MARGIN, window.innerWidth - width - QUICK_MARGIN);
+    const maxTop = Math.max(QUICK_MARGIN, window.innerHeight - height - QUICK_MARGIN);
+    const nextLeft = Math.min(Math.max(Number(left) || 0, QUICK_MARGIN), maxLeft);
+    const nextTop = Math.min(Math.max(Number(top) || 0, QUICK_MARGIN), maxTop);
+    el.style.left = `${nextLeft}px`;
+    el.style.top = `${nextTop}px`;
+    el.style.bottom = 'auto';
+    el.style.right = 'auto';
+    return { left: nextLeft, top: nextTop };
+}
+
+function applyQuickPos(el) {
+    const saved = readQuickPos();
+    if (!saved) {
+        return;
+    }
+    // 面板可能还没显示（display:none），拿不到尺寸，先按保存值落位，打开时再夹一次
+    el.style.left = `${saved.left}px`;
+    el.style.top = `${saved.top}px`;
+    el.style.bottom = 'auto';
+    el.style.right = 'auto';
+}
+
+function resetQuickPos(el) {
+    writeQuickPos(null);
+    el.style.left = '';
+    el.style.top = '';
+    el.style.bottom = '';
+    el.style.right = '';
+}
+
+function toggleQuick() {
+    const el = document.getElementById('mr_quick');
+    if (!el) {
+        return;
+    }
+    const willOpen = !el.classList.contains('mr-open');
+    el.classList.toggle('mr-open', willOpen);
+    if (willOpen) {
+        const saved = readQuickPos();
+        if (saved) {
+            placeQuick(el, saved.left, saved.top);
+        }
+    }
+}
+
+function enableQuickDrag() {
+    const el = document.getElementById('mr_quick');
+    if (!el) {
+        return;
+    }
+
+    let drag = null;
+
+    const onMove = event => {
+        if (!drag) {
+            return;
+        }
+        const dx = event.clientX - drag.startX;
+        const dy = event.clientY - drag.startY;
+        if (!drag.active) {
+            if (Math.hypot(dx, dy) < 3) {
+                return;
+            }
+            drag.active = true;
+            el.classList.add('mr-dragging');
+        }
+        event.preventDefault();
+        placeQuick(el, drag.originLeft + dx, drag.originTop + dy);
+    };
+
+    const onUp = () => {
+        if (!drag) {
+            return;
+        }
+        const moved = drag.active;
+        drag = null;
+        el.classList.remove('mr-dragging');
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onUp, true);
+        if (moved) {
+            writeQuickPos({
+                left: Number.parseFloat(el.style.left) || 0,
+                top: Number.parseFloat(el.style.top) || 0,
+            });
+        }
+    };
+
+    el.addEventListener('pointerdown', event => {
+        if (event.pointerType === 'mouse' && event.button !== 0) {
+            return;
+        }
+        const target = event.target instanceof Element ? event.target : null;
+        if (!target || !target.closest('.mr-head')) {
+            return;
+        }
+        if (target.closest('input, label, select, textarea, button, a, .mr-switch, .mr-close')) {
+            return;
+        }
+        const rect = el.getBoundingClientRect();
+        drag = {
+            startX: event.clientX,
+            startY: event.clientY,
+            originLeft: rect.left,
+            originTop: rect.top,
+            active: false,
+        };
+        window.addEventListener('pointermove', onMove, true);
+        window.addEventListener('pointerup', onUp, true);
+        window.addEventListener('pointercancel', onUp, true);
+    });
+
+    el.addEventListener('dblclick', event => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (!target || !target.closest('.mr-head')) {
+            return;
+        }
+        resetQuickPos(el);
+        toast('悬浮窗位置已复位');
+    });
+
+    window.addEventListener('resize', () => {
+        const saved = readQuickPos();
+        if (saved && el.classList.contains('mr-open')) {
+            placeQuick(el, saved.left, saved.top);
+        }
+    });
+}
+
 function syncControls() {
     const s = settings();
     $('[data-mr-setting]').each(function () {
@@ -504,6 +678,14 @@ function mountPanels() {
         $('#mr_quick').html(panelHtml());
     }
 
+    const quick = document.getElementById('mr_quick');
+    if (quick) {
+        applyQuickPos(quick);
+        quick.querySelectorAll('.mr-head, .mr-fold-hit').forEach(node => {
+            node.setAttribute('title', '按住拖动位置，双击复位');
+        });
+    }
+
     if (!$('#mr_badge').length && $('#leftSendForm').length) {
         $('#leftSendForm').append(`
             <div id="mr_badge" class="mr-badge" data-mr-action="open" title="元指令（点击管理）">
@@ -552,7 +734,7 @@ function bindEvents() {
         }
         if (action === 'open') {
             event.stopPropagation();
-            $('#mr_quick').toggleClass('mr-open');
+            toggleQuick();
             return;
         }
         if (action === 'close') {
@@ -625,6 +807,7 @@ jQuery(async () => {
         settings();
         mountPanels();
         bindEvents();
+        enableQuickDrag();
         hydrateIgnored();
         syncInjection();
         refreshUI();
