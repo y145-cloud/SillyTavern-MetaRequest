@@ -624,7 +624,9 @@ function enableQuickDrag() {
 /* ------------------------------------------------------------------ */
 
 const BADGE_POS_STORAGE_KEY = 'meta-request:badge-pos';
-let suppressBadgeOpen = false;
+// 拖动结束后极短时间内会补发一次 click，用时间窗吞掉它即可；
+// 用时间戳而不是布尔值，避免"点击落在别处、永远等不到那次 click"导致之后点不开。
+let badgeDragSuppressUntil = 0;
 
 function readBadgePos() {
     try {
@@ -715,7 +717,8 @@ function enableBadgeDrag() {
         const dx = event.clientX - drag.startX;
         const dy = event.clientY - drag.startY;
         if (!drag.active) {
-            if (Math.hypot(dx, dy) < 3) {
+            // 手指比鼠标抖得多，阈值分开：免得轻点被当成拖动、面板打不开
+            if (Math.hypot(dx, dy) < (drag.touch ? 12 : 6)) {
                 return;
             }
             drag.active = true;
@@ -741,7 +744,7 @@ function enableBadgeDrag() {
                 left: Number.parseFloat(badge.style.left) || 0,
                 top: Number.parseFloat(badge.style.top) || 0,
             });
-            suppressBadgeOpen = true;
+            badgeDragSuppressUntil = Date.now() + 500;
         }
     };
 
@@ -749,13 +752,13 @@ function enableBadgeDrag() {
         if (event.pointerType === 'mouse' && event.button !== 0) {
             return;
         }
-        suppressBadgeOpen = false;
         const rect = badge.getBoundingClientRect();
         drag = {
             startX: event.clientX,
             startY: event.clientY,
             originLeft: rect.left,
             originTop: rect.top,
+            touch: event.pointerType !== 'mouse',
             active: false,
         };
         window.addEventListener('pointermove', onMove, true);
@@ -896,8 +899,8 @@ function bindEvents() {
         }
         if (action === 'open') {
             event.stopPropagation();
-            if (suppressBadgeOpen) {
-                suppressBadgeOpen = false;
+            if (Date.now() < badgeDragSuppressUntil) {
+                badgeDragSuppressUntil = 0;
                 return;
             }
             toggleQuick();
